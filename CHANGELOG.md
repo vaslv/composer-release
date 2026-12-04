@@ -13,6 +13,12 @@ prints. The PHP classes only register the command and are not an API.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-04
+
+The API is now considered stable: from here on, breaking changes only come
+with a new major version. Projects requiring `^0.3` need to switch to `^1.0`
+(`composer require --dev vaslv/composer-release:^1.0`).
+
 ### Added
 
 - Non-interactive mode for agents and scripts: `--bump=patch|minor|major` or
@@ -72,7 +78,8 @@ prints. The PHP classes only register the command and are not an API.
   custom version from existing semver tags, keeps the tag prefix, creates an
   annotated tag and optionally pushes the branch and the tag atomically.
 
-[Unreleased]: https://github.com/vaslv/composer-release/compare/0.3.0...HEAD
+[Unreleased]: https://github.com/vaslv/composer-release/compare/1.0.0...HEAD
+[1.0.0]: https://github.com/vaslv/composer-release/compare/0.3.0...1.0.0
 [0.3.0]: https://github.com/vaslv/composer-release/compare/0.2.0...0.3.0
 [0.2.0]: https://github.com/vaslv/composer-release/compare/0.1.0...0.2.0
 [0.1.0]: https://github.com/vaslv/composer-release/releases/tag/0.1.0
