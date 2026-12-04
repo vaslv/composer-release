@@ -1,38 +1,201 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+usage() {
+    cat <<'EOF'
+Usage: release [options]
+
+Picks the next semver version from the existing git tags, creates an annotated
+tag on HEAD and optionally pushes the branch and the tag in one atomic push.
+
+Options:
+  --bump=patch|minor|major  Bump the latest version instead of asking.
+  --set-version=X.Y.Z       Release exactly this version (no prefix; the
+                            repository's existing tag prefix is applied).
+  --push                    Push the branch and the tag without asking.
+  --no-push                 Do not push and do not ask.
+  -y, --yes                 Answer yes to "Proceed?" and to the not-main
+                            branch question.
+  -n, --no-interaction      Never ask anything, even on a terminal.
+  --allow-container-push    Allow pushing from inside a container.
+  -h, --help                Show this help.
+
+Without a terminal on stdin the command never asks: it needs --bump or
+--set-version, and --yes. Without --push it creates the tag only; the summary
+prints the exact push command whenever an 'origin' remote exists.
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+usage_error() { echo "error: $*" >&2; echo "Run with --help for usage." >&2; exit 2; }
+
+bump=""
+set_version=""
+push_flag=""
+yes=0
+no_interaction=0
+allow_container_push=0
+
+while (($#)); do
+    case "$1" in
+        --bump=*) bump="${1#*=}" ;;
+        --bump)
+            (($# > 1)) || usage_error "--bump needs a value: patch, minor or major"
+            shift; bump="$1" ;;
+        --set-version=*) set_version="${1#*=}" ;;
+        --set-version)
+            (($# > 1)) || usage_error "--set-version needs a value, e.g. 1.2.3"
+            shift; set_version="$1" ;;
+        --push|--no-push)
+            if [[ -n "$push_flag" && "$push_flag" != "$1" ]]; then
+                usage_error "--push and --no-push are mutually exclusive"
+            fi
+            push_flag="$1" ;;
+        -y|--yes) yes=1 ;;
+        -n|--no-interaction) no_interaction=1 ;;
+        --allow-container-push) allow_container_push=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage_error "unknown option: $1" ;;
+    esac
+    shift
+done
+
+# semver.org: numeric components must not have leading zeros
+semver_re='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+
+if [[ -n "$bump" && -n "$set_version" ]]; then
+    usage_error "--bump and --set-version are mutually exclusive"
+fi
+case "$bump" in
+    ""|patch|minor|major) ;;
+    *) usage_error "--bump must be patch, minor or major, got '$bump'" ;;
+esac
+if [[ -n "$set_version" && ! "$set_version" =~ ^${semver_re}$ ]]; then
+    usage_error "--set-version must be X.Y.Z without a prefix, got '$set_version'"
+fi
+
+# Interactive only with a terminal on stdin: a pipe or /dev/null (agents, CI)
+# would make every `read` return an empty answer and silently pick "no".
+interactive=0
+if [[ "$no_interaction" -eq 0 && -t 0 ]]; then
+    interactive=1
+fi
+
+# Pushing happens from the host: a container (Sail, devcontainer) usually lacks
+# the developer's SSH keys and identity. _RELEASE_TEST_ROOT is a test seam that
+# relocates the probed files; it is not an interface.
+in_container() {
+    local root="${_RELEASE_TEST_ROOT:-}"
+    [[ -n "${LARAVEL_SAIL:-}" ]] && return 0
+    [[ -e "$root/.dockerenv" || -e "$root/run/.containerenv" ]] && return 0
+    [[ -r "$root/proc/1/cgroup" ]] \
+        && grep -Eq 'docker|containerd|kubepods|libpod|lxc' "$root/proc/1/cgroup" && return 0
+    return 1
+}
+container_push_blocked=0
+if [[ "$allow_container_push" -eq 0 ]] && in_container; then
+    container_push_blocked=1
+fi
+if [[ "$container_push_blocked" -eq 1 && "$push_flag" == "--push" ]]; then
+    usage_error "running inside a container: push from the host instead, or pass --allow-container-push"
+fi
+
+# Ask a yes/no question; anything but y/Y, or no answer at all, is "no".
+confirm() {
+    local answer
+    read -rp "$1 [y/N] " answer || answer=""
+    [[ "$answer" =~ ^[Yy]$ ]]
+}
+
 cd "$(git rev-parse --show-toplevel)"
 
 if [[ -n "$(git status --porcelain)" ]]; then
-    echo "error: working tree is dirty — commit or stash first" >&2
-    exit 1
+    die "working tree is dirty — commit or stash first"
 fi
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$branch" == "HEAD" ]]; then
-    echo "error: detached HEAD — check out a branch first" >&2
-    exit 1
-fi
-if [[ "$branch" != "main" && "$branch" != "master" ]]; then
-    read -rp "Current branch is '$branch' (not main). Continue? [y/N] " ans
-    [[ "$ans" =~ ^[Yy]$ ]] || exit 1
+    die "detached HEAD — check out a branch first"
 fi
 
 has_origin=0
 if git remote get-url origin >/dev/null 2>&1; then
     has_origin=1
-    git fetch --tags --quiet origin \
-        || echo "warning: could not fetch tags from origin — using local tags only" >&2
+fi
+if [[ "$has_origin" -eq 0 && "$push_flag" == "--push" ]]; then
+    usage_error "--push given, but there is no 'origin' remote to push to"
 fi
 
-# semver.org: numeric components must not have leading zeros
-semver_re='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+if [[ "$interactive" -eq 0 ]]; then
+    missing=()
+    [[ -n "$bump" || -n "$set_version" ]] || missing+=("--bump=patch|minor|major or --set-version=X.Y.Z")
+    [[ "$yes" -eq 1 ]] || missing+=("--yes")
+    if ((${#missing[@]})); then
+        {
+            echo "error: no terminal to ask on (stdin is not a TTY or --no-interaction given)."
+            echo "Pass the answers as flags:"
+            printf '  %s\n' "${missing[@]}"
+            echo "Example: composer release --bump=patch --yes"
+        } >&2
+        exit 2
+    fi
+fi
+
+if [[ "$branch" != "main" && "$branch" != "master" && "$yes" -eq 0 ]]; then
+    confirm "Current branch is '$branch' (not main). Continue?" || exit 1
+fi
+
+if [[ "$has_origin" -eq 1 ]]; then
+    # Unattended or about to push, a stale view of origin is not good enough: the
+    # next version is computed from origin's tags and the branch is checked
+    # against origin's, so an unreachable origin stops the release. On a
+    # terminal without --push a person reads the warning and decides.
+    strict=0
+    if [[ "$interactive" -eq 0 || "$push_flag" == "--push" ]]; then
+        strict=1
+    fi
+    origin_unreachable() {
+        if [[ "$strict" -eq 1 ]]; then
+            echo "$2" >&2
+            die "could not fetch $1 from origin — fix the connection and run again"
+        fi
+        echo "$2" >&2
+        echo "warning: could not fetch $1 from origin — $3" >&2
+    }
+
+    if ! fetch_err="$(git fetch --tags --quiet origin 2>&1)"; then
+        origin_unreachable "tags" "$fetch_err" "using local tags only"
+    fi
+
+    # The tag must land on a commit origin can fast-forward to; refuse a branch
+    # that is behind or has diverged before anything is created.
+    remote_ref="refs/remotes/origin/$branch"
+    if ! fetch_err="$(git fetch --quiet origin "+refs/heads/$branch:$remote_ref" 2>&1)"; then
+        rc=0
+        git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1 || rc=$?
+        if [[ "$rc" -eq 2 ]]; then
+            remote_ref=""  # branch not on origin yet: the push will create it
+        elif git rev-parse -q --verify "$remote_ref" >/dev/null; then
+            origin_unreachable "$branch" "$fetch_err" "checking against the last fetched origin/$branch"
+        else
+            origin_unreachable "$branch" "$fetch_err" "no fetched origin/$branch either, so behind/diverged is NOT checked"
+            remote_ref=""
+        fi
+    fi
+    if [[ -n "$remote_ref" ]] && ! git merge-base --is-ancestor "$remote_ref" HEAD; then
+        if git merge-base --is-ancestor HEAD "$remote_ref"; then
+            die "'$branch' is behind origin/$branch — pull first, then release"
+        fi
+        die "'$branch' has diverged from origin/$branch — rebase or merge first, then release"
+    fi
+fi
 
 # Strip the optional v before comparing: git's version sort ranks every
 # v-prefixed tag above every bare one, so mixed-style repos would pick a
 # wrong (lower) "latest" version.
-current="$(git tag --list | grep -E "^v?${semver_re}\$" | sed 's/^v//' \
-    | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1 || true)"
+all_tags="$(git tag --list)"
+current="$(grep -E "^v?${semver_re}\$" <<<"$all_tags" | sed 's/^v//' \
+    | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1 || true)"  # grep finds nothing: no tags
 
 if [[ -z "$current" ]]; then
     current="0.0.0"
@@ -54,7 +217,15 @@ next_patch="$major.$minor.$((patch + 1))"
 next_minor="$major.$((minor + 1)).0"
 next_major="$((major + 1)).0.0"
 
-cat >&2 <<EOF
+case "$bump" in
+    patch) new="$next_patch" ;;
+    minor) new="$next_minor" ;;
+    major) new="$next_major" ;;
+    *)
+        if [[ -n "$set_version" ]]; then
+            new="$set_version"
+        else
+            cat >&2 <<EOF
 
 Select next version:
   1) patch  → ${prefix}${next_patch}
@@ -64,32 +235,27 @@ Select next version:
   q) quit
 
 EOF
-
-read -rp "Choice [1-4/q]: " choice
-
-case "$choice" in
-    1) new="$next_patch" ;;
-    2) new="$next_minor" ;;
-    3) new="$next_major" ;;
-    4)
-        read -rp "Enter version (without prefix, e.g. 1.2.3): " new
-        [[ "$new" =~ ^${semver_re}$ ]] || { echo "Invalid semver" >&2; exit 1; }
+            read -rp "Choice [1-4/q]: " choice || choice=""
+            case "$choice" in
+                1) new="$next_patch" ;;
+                2) new="$next_minor" ;;
+                3) new="$next_major" ;;
+                4)
+                    read -rp "Enter version (without prefix, e.g. 1.2.3): " new || new=""
+                    [[ "$new" =~ ^${semver_re}$ ]] || die "invalid semver"
+                    ;;
+                q|Q) exit 0 ;;
+                *) die "invalid choice" ;;
+            esac
+        fi
         ;;
-    q|Q) exit 0 ;;
-    *) echo "Invalid choice" >&2; exit 1 ;;
 esac
 
 tag="${prefix}${new}"
 
 if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-    echo "error: tag $tag already exists" >&2
-    exit 1
+    die "tag $tag already exists"
 fi
-
-echo >&2
-echo "About to release: $tag" >&2
-read -rp "Proceed? [y/N] " ans
-[[ "$ans" =~ ^[Yy]$ ]] || { echo "Aborted" >&2; exit 0; }
 
 # The tag is the only source of truth, so a release writes nothing: no version
 # field to bump, no release commit, no rollback path to get wrong. A project
@@ -119,25 +285,76 @@ if [[ -n "$template" ]]; then
     message="${template//\{tag\}/$tag}"
 else
     message="$tag"
+    cat >&2 <<EOF
+warning: release.tagMessage is not set, so the tag message will be just "$tag".
+         To use your own wording, run once per clone:
+         git config release.tagMessage 'Release {tag}'
+EOF
+fi
+
+echo >&2
+echo "About to release: $tag" >&2
+if [[ "$yes" -eq 0 ]]; then
+    confirm "Proceed?" || { echo "Aborted" >&2; exit 0; }
 fi
 
 git tag -a "$tag" -m "$message"
 
+commit="$(git rev-parse HEAD)"
+if [[ "$(git rev-parse "$tag^{commit}")" != "$commit" ]]; then
+    die "tag $tag does not point at HEAD ($commit) — not pushing"
+fi
+
 echo >&2
 echo "Created tag $tag locally. Nothing in the working tree changed." >&2
 
-if [[ "$has_origin" -eq 1 ]]; then
-    read -rp "Push to origin now? [y/N] " ans || ans="n"
-    if [[ "$ans" =~ ^[Yy]$ ]]; then
-        # The branch still goes with the tag even though the release creates no
-        # commit: the tagged commit may simply not be on origin yet, and an
-        # atomic push either lands both or neither, never a tag pointing at a
-        # commit nobody else can fetch.
-        git push --atomic origin "$branch" "$tag"
-        echo "Pushed." >&2
+# The branch still goes with the tag even though the release creates no
+# commit: the tagged commit may simply not be on origin yet, and an atomic push
+# either lands both or neither, never a tag pointing at a commit nobody else
+# can fetch. %q keeps the printed command safe to paste whatever the branch is
+# called.
+printf -v push_cmd 'git push --atomic origin %q %q' "$branch" "$tag"
+want_push=0
+pushed="no"
+push_note=""
+push_failed=0
+
+if [[ "$has_origin" -eq 0 ]]; then
+    push_note="no 'origin' remote configured"
+elif [[ "$container_push_blocked" -eq 1 ]]; then
+    push_note="running inside a container — run the push command on the host"
+elif [[ "$push_flag" == "--push" ]]; then
+    want_push=1
+elif [[ "$push_flag" == "--no-push" ]]; then
+    push_note="--no-push given"
+elif [[ "$interactive" -eq 1 ]]; then
+    if confirm "Push to origin now?"; then
+        want_push=1
     else
-        echo "Not pushed. Run: git push --atomic origin $branch $tag" >&2
+        push_note="declined"
     fi
 else
-    echo "No 'origin' remote configured — tag created locally, nothing to push." >&2
+    push_note="no --push given"
+fi
+
+if [[ "$want_push" -eq 1 ]]; then
+    if git push --atomic origin "$branch" "$tag"; then
+        pushed="yes"
+    else
+        push_failed=1
+        push_note="push FAILED — tag $tag exists only locally"
+    fi
+fi
+
+echo
+echo "Release summary"
+echo "  tag:     $tag"
+echo "  commit:  $commit"
+echo "  pushed:  $pushed${push_note:+ ($push_note)}"
+if [[ "$has_origin" -eq 1 ]]; then
+    echo "  push:    $push_cmd"
+fi
+if [[ "$push_failed" -eq 1 ]]; then
+    printf '  undo:    git tag -d %q\n' "$tag"
+    exit 1
 fi
