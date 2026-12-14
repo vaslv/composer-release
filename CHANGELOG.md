@@ -11,7 +11,12 @@ The `composer release` command (also `vendor/bin/release`): its options, exit
 codes, the `release.tagMessage` git setting, and the `Release summary` block it
 prints. The PHP classes only register the command and are not an API.
 
-## [Unreleased]
+## [1.0.1] - 2026-12-14
+
+### Changed
+
+- Development: the test suite also runs on PHPUnit 13 (`^9.6 || ^13.0`);
+  PHPUnit 9.6 stays for PHP 7.4–8.3. Nothing changes for consumers.
 
 ## [1.0.0] - 2026-12-04
 
@@ -78,7 +83,8 @@ with a new major version. Projects requiring `^0.3` need to switch to `^1.0`
   custom version from existing semver tags, keeps the tag prefix, creates an
   annotated tag and optionally pushes the branch and the tag atomically.
 
-[Unreleased]: https://github.com/vaslv/composer-release/compare/1.0.0...HEAD
+[Unreleased]: https://github.com/vaslv/composer-release/compare/1.0.1...HEAD
+[1.0.1]: https://github.com/vaslv/composer-release/compare/1.0.0...1.0.1
 [1.0.0]: https://github.com/vaslv/composer-release/compare/0.3.0...1.0.0
 [0.3.0]: https://github.com/vaslv/composer-release/compare/0.2.0...0.3.0
 [0.2.0]: https://github.com/vaslv/composer-release/compare/0.1.0...0.2.0
